@@ -29,6 +29,7 @@ from core.events import (
     EventPriority, ProgressTracker
 )
 from rm.optimizer import EMSRbOptimizer, DemandForecast as OptimizerForecast
+from rm.network_optimizer import NetworkLPOptimizer, ItineraryProduct
 from demand.forecaster import DemandForecaster, ForecastMethod
 from core.reservation import ReservationSystem
 from choice.frat5 import FRAT5Model
@@ -237,6 +238,7 @@ class Simulator:
         # State
         self.flight_dates: Dict[str, FlightDate] = {}
         self.bookings: List[Booking] = []
+        self.recorded_flights: set = set() # Track flights that have been recorded by forecaster
         self.current_date: date = config.start_date
         self.status = SimulationStatus.INITIALIZED
         
@@ -328,8 +330,14 @@ class Simulator:
         )
         
         # Initialize RM optimizer
+        self.network_optimizer = NetworkLPOptimizer() # Always init network optimizer
+        
         if self.config.rm_method == "EMSR-b":
             self.rm_optimizer = EMSRbOptimizer()
+        elif self.config.rm_method == "LP":
+            # LP uses NetworkLPOptimizer directly in _handle_rm_optimization
+            self.logger.info("Using Network LP Optimizer")
+            self.rm_optimizer = None # Not used for leg-based
         elif self.config.rm_method == "BidPrice":
             from rm.bid_price_optimizer import HeuristicBidPriceOptimizer
             self.rm_optimizer = HeuristicBidPriceOptimizer()
@@ -500,7 +508,7 @@ class Simulator:
         solutions = self._search_travel_solutions(request)
         
         if not solutions:
-            self.logger.info(f"REJECTED - No availability: {request.origin.code}->{request.destination.code} "
+            self.logger.debug(f"REJECTED - No availability: {request.origin.code}->{request.destination.code} "
                            f"on {request.departure_date}, {request.party_size} pax, "
                            f"segment={request.customer.segment.value}")
             # Record rejected request
@@ -526,7 +534,7 @@ class Simulator:
         chosen_solution = self._customer_choice(solutions, request.customer)
         
         if chosen_solution is None:
-            self.logger.info(f"REJECTED - Customer declined: {request.origin.code}->{request.destination.code} "
+            self.logger.debug(f"REJECTED - Customer declined: {request.origin.code}->{request.destination.code} "
                            f"on {request.departure_date}, {request.party_size} pax, "
                            f"WTP=${request.customer.willingness_to_pay:.0f}, "
                            f"segment={request.customer.segment.value}")
@@ -551,7 +559,7 @@ class Simulator:
             flight = booking.solution.flights[0]
             booking_class = booking.solution.booking_classes[0]
             dtd = (flight.departure_date - booking.booking_time.date()).days
-            self.logger.info(f"BOOKED - {booking.booking_id[:8]}: "
+            self.logger.debug(f"BOOKED - {booking.booking_id[:8]}: "
                            f"{flight.schedule.flight_code} {flight.departure_date} "
                            f"{flight.schedule.route.origin.code}->{flight.schedule.route.destination.code}, "
                            f"{booking.party_size} pax in {booking_class}, "
@@ -574,7 +582,7 @@ class Simulator:
             # Possibly generate cancellation event
             self._maybe_generate_cancellation(booking)
         else:
-            self.logger.info(f"REJECTED - Booking failed: {request.origin.code}->{request.destination.code}")
+            self.logger.debug(f"REJECTED - Booking failed: {request.origin.code}->{request.destination.code}")
             # Record rejected request
             if self.data_exporter:
                 self.data_exporter.add_request(request, accepted=False, 
@@ -631,47 +639,111 @@ class Simulator:
         
         self.logger.info(f"Running RM optimization for {len(data.flight_dates)} flights")
         
-        for flight_date in data.flight_dates:
-            try:
-                # 1. Get Forecast
+        if self.config.rm_method == "LP":
+            # Network LP Optimization
+            # 1. Gather all flights in the optimization window
+            flights = data.flight_dates
+            
+            # 2. Construct Products (Itineraries)
+            products = []
+            
+            # For each flight, we have products for each booking class
+            # In a real network, we would have multi-leg itineraries.
+            # Here we assume single-leg itineraries for simplicity unless we have a route graph.
+            # We'll iterate through flights and create products for each class.
+            
+            for flight in flights:
+                # Get forecast for this flight
                 forecast_obj = self.forecaster.forecast_demand(
-                    flight_date, 
+                    flight, 
                     self.current_date, 
-                    flight_date.bookings
+                    flight.bookings
                 )
                 
-                # 2. Convert to OptimizerForecast
-                optimizer_forecasts = []
-                for bc, mean in forecast_obj.forecasts.items():
-                    # Use Poisson assumption: std = sqrt(mean)
-                    std = np.sqrt(mean) if mean > 0 else 0
-                    
-                    opt_forecast = OptimizerForecast(
-                        booking_class=bc,
-                        mean=mean,
-                        std=std,
-                        distribution="poisson"
+                fares = self._get_fares_for_optimization(flight)
+                
+                for bc, demand in forecast_obj.forecasts.items():
+                    if demand > 0:
+                        product = ItineraryProduct(
+                            product_id=f"{flight.flight_id}_{bc.value}",
+                            legs=[flight.flight_id],
+                            fare=fares.get(bc, 0.0),
+                            demand_mean=demand,
+                            booking_class=bc
+                        )
+                        products.append(product)
+            
+            # 3. Run LP
+            bid_prices = self.network_optimizer.optimize(flights, products)
+            
+            # 4. Apply Bid Prices
+            for flight in flights:
+                bp = bid_prices.get(flight.flight_id, 0.0)
+                # Store the single bid price for the leg
+                # In reality, bid prices might be bucketed, but for LP shadow price it's one value per resource
+                flight.bid_prices = [bp] * len(BookingClass) # Simplified storage
+                
+                # Update booking limits based on bid price
+                # Accept if Fare >= Bid Price
+                fares = self._get_fares_for_optimization(flight)
+                limits = {}
+                capacity = sum(flight.capacity.values())
+                
+                # Simple control: If Fare >= BidPrice, Open (Limit=Capacity), else Closed (Limit=0)
+                # This is "Bid Price Control"
+                for bc, fare in fares.items():
+                    if fare >= bp:
+                        limits[bc] = capacity
+                    else:
+                        limits[bc] = 0
+                
+                flight.booking_limits = limits
+                self.logger.info(f"Optimized {flight.flight_id} (LP): BP=${bp:.2f}")
+                
+        else:
+            # Leg-based Optimization (EMSR-b)
+            for flight_date in data.flight_dates:
+                try:
+                    # 1. Get Forecast
+                    forecast_obj = self.forecaster.forecast_demand(
+                        flight_date, 
+                        self.current_date, 
+                        flight_date.bookings
                     )
-                    optimizer_forecasts.append(opt_forecast)
-                
-                # 3. Get Fares
-                fares = self._get_fares_for_optimization(flight_date)
-                
-                # 4. Optimize
-                control = self.rm_optimizer.optimize(
-                    flight_date,
-                    optimizer_forecasts,
-                    fares
-                )
-                
-                # 5. Apply controls
-                flight_date.booking_limits = control.booking_limits
-                flight_date.bid_prices = control.bid_prices
-                
-                self.logger.debug(f"Optimized {flight_date.flight_id}: {control.booking_limits}")
-                
-            except Exception as e:
-                self.logger.error(f"Error optimizing flight {flight_date.flight_id}: {str(e)}")
+                    
+                    # 2. Convert to OptimizerForecast
+                    optimizer_forecasts = []
+                    for bc, mean in forecast_obj.forecasts.items():
+                        # Use Poisson assumption: std = sqrt(mean)
+                        std = np.sqrt(mean) if mean > 0 else 0
+                        
+                        opt_forecast = OptimizerForecast(
+                            booking_class=bc,
+                            mean=mean,
+                            std=std,
+                            distribution="poisson"
+                        )
+                        optimizer_forecasts.append(opt_forecast)
+                    
+                    # 3. Get Fares
+                    fares = self._get_fares_for_optimization(flight_date)
+                    
+                    # 4. Optimize
+                    if self.rm_optimizer:
+                        control = self.rm_optimizer.optimize(
+                            flight_date,
+                            optimizer_forecasts,
+                            fares
+                        )
+                        
+                        # 5. Apply controls
+                        flight_date.booking_limits = control.booking_limits
+                        flight_date.bid_prices = control.bid_prices
+                        
+                        self.logger.debug(f"Optimized {flight_date.flight_id}: {control.booking_limits}")
+                    
+                except Exception as e:
+                    self.logger.error(f"Error optimizing flight {flight_date.flight_id}: {str(e)}")
         
         self.results.rm_optimization_count += 1
 
@@ -913,10 +985,11 @@ class Simulator:
         import random
         
         # Cancellation rate varies by segment
-        cancel_prob = 0.05  # 5% base rate
+        # Reduced from 0.05/0.10 to 0.01/0.02 to avoid excessive churn
+        cancel_prob = 0.01  # 1% base rate
         
         if booking.customer.segment == CustomerSegment.BUSINESS:
-            cancel_prob = 0.10  # Business travelers cancel more
+            cancel_prob = 0.02  # Business travelers cancel more
         
         if random.random() < cancel_prob:
             # Schedule cancellation 1-30 days after booking
@@ -932,6 +1005,13 @@ class Simulator:
                     data=CancellationEvent(booking=booking)
                 )
     
+    def _process_departures(self, check_date: date) -> None:
+        """Process flights that have departed by check_date."""
+        for flight_id, fd in self.flight_dates.items():
+            if fd.departure_date < check_date and flight_id not in self.recorded_flights:
+                self.forecaster.record_flight_outcome(fd)
+                self.recorded_flights.add(flight_id)
+
     def run(self) -> SimulationResults:
         """
         Run the complete simulation.
@@ -955,25 +1035,39 @@ class Simulator:
         if self.config.progress_bar:
             pbar = tqdm(total=total_events, desc="Processing Events")
         
+        events_processed = 0
         try:
             # Main event loop
             while not self.event_manager.is_empty():
                 event = self.event_manager.pop_next_event()
+                if event is None:
+                    continue
                 
                 # Update current date
                 if event.timestamp.date() != self.current_date:
+                    # Process departures for the previous day(s)
+                    self._process_departures(event.timestamp.date())
+                    
                     self.current_date = event.timestamp.date()
                     self.logger.debug(f"Simulation date: {self.current_date}")
                 
                 # Process event
                 self.event_manager.process_event(event)
+                events_processed += 1
                 
                 if pbar:
                     pbar.update(1)
                 
-                # Debug logging
-                if self.event_manager.size() % 100 == 0:
-                    print(f"DEBUG: Remaining events: {self.event_manager.size()}", flush=True)
+                # Batch DB commit
+                if self.db and events_processed % 1000 == 0:
+                    self.db.commit()
+            
+            # Final commit
+            if self.db:
+                self.db.commit()
+
+            # Process any remaining departures
+            self._process_departures(self.config.end_date + timedelta(days=1))
             
             self.status = SimulationStatus.COMPLETED
             

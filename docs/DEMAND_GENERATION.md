@@ -1,0 +1,97 @@
+# Demand Generation Methodology
+
+This document details the mathematical models and algorithms used in `pyairline_rm` to generate realistic airline booking data. The system uses a bottom-up approach, simulating individual customer requests based on statistical distributions derived from industry standard Revenue Management (RM) theory.
+
+## 1. Overview
+
+The demand generation engine (`demand/generator.py`) operates on a **stream-based** model. A "stream" represents a specific Origin-Destination (O-D) pair with defined characteristics.
+
+For each departure date in the simulation window, the engine:
+1.  Determines the total volume of demand (Arrival Process).
+2.  Generates individual booking requests.
+3.  Assigns customer attributes (Segment, WTP, etc.).
+4.  Determines the booking time (Booking Curve).
+
+## 2. Arrival Process
+
+The number of booking requests for a specific flight (departure date $d$) is modeled using a **Gaussian approximation of a Poisson process**, which is standard for high-volume demand streams [1].
+
+$$ N_d \sim \mathcal{N}(\mu_{adj}, \sigma_{adj}) $$
+
+Where $\mu_{adj}$ is the base daily demand adjusted for seasonality:
+
+$$ \mu_{adj} = \mu_{base} \times S_{month} \times S_{dow} \times S_{holiday} $$
+
+### Seasonality Layers
+To ensure realism, three distinct layers of seasonality are applied:
+
+1.  **Monthly Seasonality ($S_{month}$):**
+    *   **Northern Hemisphere:** Summer peak (July/August), Winter trough (Jan/Feb).
+    *   **Southern Hemisphere:** Inverse pattern (Dec/Jan peak).
+    *   **Tropical:** Consistent demand with minor fluctuations.
+    *   *Implementation:* `demand.generator.get_seasonality_for_route`
+
+2.  **Weekly Seasonality ($S_{dow}$):**
+    *   Models the business/leisure mix.
+    *   **Business Routes:** Peaks on Mon/Thu/Fri.
+    *   **Leisure Routes:** Peaks on Fri/Sun.
+    *   *Reference:* Belobaba (1987) on day-of-week indices [2].
+
+3.  **Holiday Seasonality ($S_{holiday}$):**
+    *   **Fixed Holidays:** Christmas, New Year's (Gregorian dates).
+    *   **Variable Holidays:** Lunar New Year, Diwali, Easter (Calculated dynamically).
+    *   Multipliers typically range from $1.2x$ to $1.5x$.
+
+## 3. Booking Curves (Time-to-Arrival)
+
+The "Booking Curve" defines *when* a customer books relative to the departure date ($t = DTD$). We use distinct probability distributions for each customer segment to model realistic arrival patterns [3].
+
+### Business Segment
+*   **Distribution:** **Exponential Distribution**
+*   **Formula:** $f(t; \lambda) = \lambda e^{-\lambda t}$
+*   **Parameters:** Mean ($\mu$) = 7 days.
+*   **Behavior:** Highest probability of booking is at $t=0$ (day of departure), decaying exponentially as we go further out. This models the "last-minute" nature of business travel.
+
+### Premium Leisure Segment
+*   **Distribution:** **Gamma Distribution**
+*   **Formula:** $f(t; k, \theta) = \frac{t^{k-1}e^{-t/\theta}}{\theta^k \Gamma(k)}$
+*   **Parameters:** Shape ($k$) = 2.0, Scale ($\theta$) = 10.0.
+*   **Behavior:** Peaks around 10-14 days out. Represents travelers who plan ahead but not months in advance.
+
+### Leisure / VFR / Group Segments
+*   **Distribution:** **Normal Distribution**
+*   **Parameters:**
+    *   **Leisure:** $\mu=45, \sigma=20$
+    *   **VFR:** $\mu=60, \sigma=30$
+    *   **Group:** $\mu=90, \sigma=30$
+*   **Behavior:** Symmetric booking windows centered around a specific planning horizon.
+
+## 4. Customer Attributes
+
+Each generated booking request is assigned a `Customer` object with specific attributes.
+
+### Willingness to Pay (WTP)
+WTP is modeled using a **Log-Normal Distribution**, which prevents negative values and allows for a long "tail" of high-value customers [1].
+
+$$ WTP \sim \text{LogNormal}(\mu_{seg}, \sigma_{seg}) $$
+
+*   **Business:** High mean, high variance (price insensitive).
+*   **Leisure:** Low mean, low variance (price sensitive).
+
+### Party Size
+*   **Business:** Bernoulli trial (mostly 1, rarely 2).
+*   **Leisure:** **Poisson Distribution** ($\lambda = 1.2$) clipped to $[1, 9]$.
+
+## 5. References
+
+1.  **Talluri, K. T., & van Ryzin, G. J. (2004).** *The Theory and Practice of Revenue Management*. Springer.
+    *   *Primary reference for Poisson arrival processes and WTP distributions.*
+2.  **Belobaba, P. P. (1987).** *Air Travel Demand and Airline Seat Inventory Management*. MIT Doctoral Thesis.
+    *   *Foundational work on booking curves and seasonality indices.*
+3.  **Weatherford, L. R., & Bodily, S. E. (1992).** *A Taxonomy and Research Overview of Perishable-Asset Revenue Management*. Operations Research.
+    *   *Discusses the importance of segment-specific arrival patterns.*
+4.  **Chatwin, R. E. (1999).** *Continuous-Time Airline Overbooking with Time-Dependent Fares and Refunds*. Transportation Science.
+    *   *Supports the use of continuous time distributions (Exponential/Gamma) for arrival processes.*
+
+---
+*Documentation generated by GitHub Copilot on December 8, 2025.*

@@ -66,6 +66,12 @@ class DatabaseManager:
         )
         """)
         
+        # Add index for faster revenue updates
+        cursor.execute("""
+        CREATE INDEX IF NOT EXISTS idx_bookings_flight_date 
+        ON bookings (flight_code, departure_date, is_cancelled)
+        """)
+        
         # Flights Table
         cursor.execute("""
         CREATE TABLE IF NOT EXISTS flights (
@@ -112,7 +118,7 @@ class DatabaseManager:
             loyalty_tier,
             ancillary_prefs
         ))
-        self.conn.commit()
+        # self.conn.commit() - Removed for batch performance
 
     def insert_booking(self, booking: Booking):
         """Insert a booking record."""
@@ -163,20 +169,14 @@ class DatabaseManager:
             is_personalized,
             booking.is_cancelled
         ))
-        self.conn.commit()
+        # self.conn.commit() - Removed for batch performance
 
     def update_flight_stats(self, flight: FlightDate):
         """Update flight statistics."""
         cursor = self.conn.cursor()
         
-        revenue = sum(b.total_paid for b in flight.bookings.values() if hasattr(b, 'total_paid')) 
-        # Note: FlightDate.bookings is Dict[BookingClass, int], not list of Booking objects.
-        # We need to calculate revenue differently or pass it in.
-        # Actually, FlightDate doesn't store revenue directly usually.
-        # But let's use what we have.
-        
-        # For now, let's just store capacity and counts.
-        # Revenue calculation might need to be done at the end or aggregated from bookings table.
+        # Revenue is calculated from bookings table in update_flight_revenue_from_bookings
+        revenue = 0.0
         
         cursor.execute("""
         INSERT OR REPLACE INTO flights (
@@ -195,7 +195,7 @@ class DatabaseManager:
             flight.load_factor(),
             0.0  # Placeholder
         ))
-        self.conn.commit()
+        # self.conn.commit() - Removed for batch performance
         
     def update_flight_revenue_from_bookings(self):
         """Recalculate flight revenue from bookings table."""
@@ -236,3 +236,12 @@ class DatabaseManager:
         except sqlite3.Error as e:
             logger.error(f"Error fetching from {table_name}: {e}")
             return []
+
+    def commit(self):
+        """Commit current transaction."""
+        self.conn.commit()
+
+    def close(self):
+        """Close database connection."""
+        if hasattr(self, 'conn') and self.conn:
+            self.conn.close()

@@ -26,6 +26,7 @@ except ImportError:
 from core.models import BookingClass, FlightDate, CustomerSegment
 from demand.elasticity import ElasticityModel
 from choice.frat5 import FRAT5Model
+from rm.unconstraining import DemandUnconstrainer, HistoricalFlightData
 
 
 class ForecastMethod(Enum):
@@ -38,6 +39,7 @@ class ForecastMethod(Enum):
     NEURAL_NETWORK = "neural_network"
     XGBOOST = "xgboost"  # If available
     ENSEMBLE = "ensemble"  # Combine multiple methods
+    UNCONSTRAINED_EM = "unconstrained_em" # EM-based unconstraining
 
 
 @dataclass
@@ -152,6 +154,10 @@ class DemandForecaster:
         
         # FRAT5 model for unconstraining
         self.frat5_model = FRAT5Model()
+        
+        # EM Unconstrainer
+        self.unconstrainer = DemandUnconstrainer()
+        self.flight_outcomes: Dict[str, HistoricalFlightData] = {} # flight_id -> outcome
     
     def record_booking(
         self,
@@ -167,6 +173,45 @@ class DemandForecaster:
         self.booking_history[flight_date_id].append(
             (booking_date, booking_class, passengers)
         )
+        
+    def record_flight_outcome(self, flight_date: FlightDate):
+        """
+        Record the final outcome of a flight for unconstraining.
+        Captures final bookings and whether classes were constrained.
+        """
+        bookings = {}
+        availability = {}
+        
+        for bc in BookingClass:
+            # Get final bookings
+            count = flight_date.bookings.get(bc, 0)
+            bookings[bc.value] = count
+            
+            # Check if constrained
+            # A class is constrained if bookings >= limit
+            limit = flight_date.booking_limits.get(bc, float('inf'))
+            was_open = count < limit
+            availability[bc.value] = was_open
+            
+        # Also check total capacity constraint
+        total_bookings = sum(bookings.values())
+        total_capacity = sum(flight_date.capacity.values())
+        if total_bookings >= total_capacity:
+            # If flight full, all classes effectively constrained
+            for k in availability:
+                availability[k] = False
+                
+        outcome = HistoricalFlightData(
+            flight_id=flight_date.flight_id,
+            bookings=bookings,
+            availability=availability,
+            capacity=total_capacity,
+            final_load=total_bookings
+        )
+        
+        # Store by route/day_of_week key for aggregation
+        # For now, just store by ID, we'll aggregate later
+        self.flight_outcomes[flight_date.flight_id] = outcome
     
     def forecast_demand(
         self,
@@ -230,12 +275,81 @@ class DemandForecaster:
         
         return forecast
 
-    def apply_price_elasticity(
+    def _get_unconstrained_parameters(
         self,
-        forecast: DemandForecast,
-        current_prices: Dict[BookingClass, float],
-        base_prices: Optional[Dict[BookingClass, float]] = None
+        flight_date: FlightDate
+    ) -> Dict[str, Tuple[float, float]]:
+        """
+        Get unconstrained demand parameters (mean, std) for this flight's route.
+        Uses EM algorithm on historical flight outcomes.
+        """
+        # Filter history for relevant flights (same route)
+        # Ideally also same DOW and Season, but for now just Route
+        relevant_history = []
+        target_route = flight_date.schedule.route
+        
+        for outcome in self.flight_outcomes.values():
+            # We need to check if the outcome corresponds to the same route
+            # Since we only stored flight_id, we might need to parse it or store route info
+            # For this implementation, we'll assume flight_id contains route info or we check all
+            # A better way is to store outcomes by route key.
+            
+            # Hack: Check if flight_id starts with airline code and flight number
+            # Ideally we should store route in HistoricalFlightData
+            if outcome.flight_id.startswith(flight_date.schedule.flight_code):
+                relevant_history.append(outcome)
+                
+        if not relevant_history:
+            return {}
+            
+        # Run EM Unconstraining
+        classes = [bc.value for bc in BookingClass]
+        params = self.unconstrainer.unconstrain_demand(relevant_history, classes)
+        return params
+
+    def _forecast_historical_average(
+        self,
+        flight_date: FlightDate,
+        current_bookings: Dict[BookingClass, int]
     ) -> DemandForecast:
+        """
+        Forecast using historical averages (unconstrained if possible).
+        """
+        forecast_vals = {}
+        
+        # Try to get unconstrained parameters
+        params = self._get_unconstrained_parameters(flight_date)
+        
+        if params:
+            self.logger.debug(f"Using unconstrained parameters for {flight_date.flight_id}")
+            for bc in BookingClass:
+                mean, std = params.get(bc.value, (0.0, 0.0))
+                # Subtract current bookings to get remaining demand?
+                # No, historical average usually predicts TOTAL demand.
+                # Remaining = Total - Current
+                current = current_bookings.get(bc, 0)
+                remaining = max(0.0, mean - current)
+                forecast_vals[bc] = remaining
+        else:
+            # Fallback to simple average of raw bookings
+            # (This is the "Constrained" forecast)
+            history = self.booking_history.get(flight_date.flight_id, [])
+            # This history structure is per-booking, not per-flight total.
+            # We need aggregated history.
+            # Let's use self.flight_outcomes if available, else 0
+            
+            # Simple fallback: just use a static default if no history
+            for bc in BookingClass:
+                forecast_vals[bc] = 10.0 # Placeholder
+        
+        return DemandForecast(
+            flight_date_id=flight_date.flight_id,
+            forecast_date=date.today(),
+            forecasts=forecast_vals,
+            total_forecast=sum(forecast_vals.values()),
+            method_used="historical_average_unconstrained" if params else "historical_average_simple"
+        )
+
         """
         Adjust forecast based on price elasticity.
         """
@@ -488,9 +602,21 @@ class DemandForecaster:
                 if current > 0:
                     forecast.forecasts[booking_class] = current * pickup_factor
                 else:
-                    forecast.forecasts[booking_class] = self._get_average_demand(
-                        booking_class
-                    ) * pickup_factor
+                    # Try unconstrained first
+                    unconstrained_mean = 0.0
+                    # Only run unconstraining if we have history
+                    if self.flight_outcomes:
+                        params = self._get_unconstrained_parameters(flight_date)
+                        if booking_class.value in params:
+                            unconstrained_mean = params[booking_class.value][0]
+                            self.logger.debug(f"Using unconstrained demand for {booking_class.value}: {unconstrained_mean:.2f}")
+                    
+                    if unconstrained_mean > 0:
+                        forecast.forecasts[booking_class] = unconstrained_mean * pickup_factor
+                    else:
+                        forecast.forecasts[booking_class] = self._get_average_demand(
+                            booking_class
+                        ) * pickup_factor
         
         forecast.total_forecast = sum(forecast.forecasts.values())
         

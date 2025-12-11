@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from core.simulator import Simulator, SimulationConfig
 from core.models import BookingClass
 from demand.forecaster import DemandForecaster, ForecastMethod
-from demand.generator import MultiStreamDemandGenerator, generate_default_holidays
+from demand.generator import MultiStreamDemandGenerator, generate_holidays_for_route
 from inventory.network import NetworkOptimizer
 from competition.market import Market
 
@@ -244,17 +244,20 @@ def run_simulation_task(sim_id: str, request: SimulationRequest):
              demand_streams = [s for s in demand_streams if s.origin.code == 'JFK' and s.destination.code == 'LAX']
         
         # Generate holidays if enabled
-        holidays = {}
+        years = []
         if request.enable_holidays:
             years = list(range(request.start_date.year, request.end_date.year + 1))
-            holidays = generate_default_holidays(years)
-            logger.info(f"Generated {len(holidays)} holiday dates for years {years}")
 
         # Apply demand pattern adjustments
         for stream in demand_streams:
-            # Apply holidays
+            # Apply holidays specific to route
             if request.enable_holidays:
-                stream.holidays = holidays
+                # Extract country from airport objects
+                # Assuming Airport object has .country attribute
+                origin_country = getattr(stream.origin, 'country', 'US')
+                dest_country = getattr(stream.destination, 'country', 'US')
+                
+                stream.holidays = generate_holidays_for_route(years, origin_country, dest_country)
 
             # Use explicit mean/std from request
             stream.mean_daily_demand = request.demand_mean * request.demand_multiplier

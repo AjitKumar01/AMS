@@ -78,35 +78,19 @@ class DemandStreamConfig:
     def __post_init__(self):
         """Initialize default patterns if not provided."""
         if self.seasonality is None:
-            self.seasonality = self.get_default_seasonality()
+            # Use smart seasonality based on route
+            self.seasonality = get_seasonality_for_route(
+                self.origin.country, 
+                self.destination.country
+            )
         if self.day_of_week_pattern is None:
             self.day_of_week_pattern = self.get_default_dow_pattern()
         if self.booking_curve is None:
             self.booking_curve = self.get_default_booking_curve()
     
     def get_default_seasonality(self) -> Dict[int, float]:
-        """
-        Generate default monthly seasonality factors.
-        
-        Based on typical northern hemisphere travel patterns:
-        - Summer peak (Jun-Aug)
-        - Winter holiday peak (Dec)
-        - Shoulder seasons (Jan-Feb, Sep-Nov)
-        """
-        return {
-            1: 0.85,  # Jan: Post-holiday slump
-            2: 0.90,  # Feb: Low season
-            3: 1.00,  # Mar: Spring break start
-            4: 1.05,  # Apr: Spring
-            5: 1.05,  # May: Pre-summer
-            6: 1.20,  # Jun: Summer start
-            7: 1.30,  # Jul: Summer peak
-            8: 1.30,  # Aug: Summer peak
-            9: 1.00,  # Sep: Back to school
-            10: 1.00, # Oct: Fall
-            11: 0.95, # Nov: Pre-holiday (excluding Thanksgiving)
-            12: 1.25  # Dec: Holiday season
-        }
+        """Legacy wrapper for Northern Hemisphere seasonality."""
+        return get_northern_hemisphere_seasonality()
 
     def get_default_dow_pattern(self) -> Dict[int, float]:
         """
@@ -358,27 +342,27 @@ class DemandGenerator:
         """Sample Days To Departure based on booking curve and segment."""
         
         if segment == CustomerSegment.BUSINESS:
-            # Business books late (0-14 days)
-            mean = 7.0
-            std = 5.0
-        elif segment == CustomerSegment.LEISURE:
-            # Leisure books early (21-60 days)
-            mean = 45.0
-            std = 20.0
-        elif segment == CustomerSegment.PREMIUM_LEISURE:
-            # Premium Leisure books moderately early (14-45 days)
-            mean = 30.0
-            std = 15.0
-        elif segment == CustomerSegment.VFR:
-            # VFR books very early or very late (bimodal), simplified to early
-            mean = 60.0
-            std = 30.0
-        else: # Group
-            mean = 90.0
-            std = 30.0
+            # Business: Exponential distribution (Peak at 0 days out)
+            # Mean = 7 days
+            advance_days = self.rng.exponential(scale=7.0)
             
-        advance_days = self.rng.normal(mean, std)
-        
+        elif segment == CustomerSegment.PREMIUM_LEISURE:
+            # Premium Leisure: Gamma distribution (Peak around 10-14 days out)
+            # Shape=2, Scale=10 => Mean=20, Mode=10
+            advance_days = self.rng.gamma(shape=2.0, scale=10.0)
+            
+        elif segment == CustomerSegment.LEISURE:
+            # Leisure: Normal distribution (Peak around 45 days out)
+            advance_days = self.rng.normal(loc=45.0, scale=20.0)
+            
+        elif segment == CustomerSegment.VFR:
+            # VFR: Normal distribution (Peak around 60 days out)
+            advance_days = self.rng.normal(loc=60.0, scale=30.0)
+            
+        else: # Group
+            # Group: Normal distribution (Peak around 90 days out)
+            advance_days = self.rng.normal(loc=90.0, scale=30.0)
+            
         return int(np.clip(
             advance_days,
             self.config.min_advance_days,
@@ -688,95 +672,360 @@ class MultiStreamDemandGenerator:
         return stats
 
 
-def generate_default_holidays(years: List[int]) -> Dict[date, float]:
-    """
-    Generate default holiday multipliers for given years.
-    
-    Includes:
-    - New Year's (Low on day, High after)
-    - Valentine's Day (Minor bump)
-    - July 4th (US Independence Day)
-    - Christmas Season (High before/after, Low on day)
-    """
+def get_easter_date(year: int) -> date:
+    """Calculate Western Easter date using Computus algorithm."""
+    a = year % 19
+    b = year // 100
+    c = year % 100
+    d = b // 4
+    e = b % 4
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i = c // 4
+    k = c % 4
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month = (h + l - 7 * m + 114) // 31
+    day = ((h + l - 7 * m + 114) % 31) + 1
+    return date(year, month, day)
+
+def get_us_holidays(year: int) -> Dict[date, float]:
+    """Generate US holidays."""
     holidays = {}
-    for year in years:
-        # New Year's
-        holidays[date(year, 1, 1)] = 0.6  # Low demand on actual day
-        holidays[date(year, 1, 2)] = 1.4  # Return travel
-        holidays[date(year, 1, 3)] = 1.3
+    
+    # New Year's
+    holidays[date(year, 1, 1)] = 0.6
+    holidays[date(year, 1, 2)] = 1.4
+    
+    # Memorial Day (Last Mon May)
+    may_31 = date(year, 5, 31)
+    memorial_day = may_31 - timedelta(days=may_31.weekday())
+    holidays[memorial_day] = 0.7
+    holidays[memorial_day - timedelta(days=3)] = 1.3
+    
+    # July 4th
+    holidays[date(year, 7, 4)] = 0.7
+    holidays[date(year, 7, 3)] = 1.2
+    holidays[date(year, 7, 5)] = 1.2
+    
+    # Labor Day (1st Mon Sep)
+    sep_1 = date(year, 9, 1)
+    days_to_mon = (0 - sep_1.weekday() + 7) % 7
+    labor_day = sep_1 + timedelta(days=days_to_mon)
+    holidays[labor_day] = 0.7
+    holidays[labor_day - timedelta(days=3)] = 1.3
+    
+    # Thanksgiving (4th Thu Nov)
+    nov_1 = date(year, 11, 1)
+    days_to_first_thu = (3 - nov_1.weekday() + 7) % 7
+    first_thu = nov_1 + timedelta(days=days_to_first_thu)
+    thanksgiving = first_thu + timedelta(weeks=3)
+    holidays[thanksgiving] = 0.6
+    holidays[thanksgiving - timedelta(days=1)] = 1.5
+    holidays[thanksgiving + timedelta(days=3)] = 1.5
+    
+    # Christmas
+    holidays[date(year, 12, 25)] = 0.5
+    for d in range(20, 25): holidays[date(year, 12, d)] = 1.4
+    for d in range(26, 31): holidays[date(year, 12, d)] = 1.2
         
-        # Valentine's (minor bump)
-        holidays[date(year, 2, 14)] = 1.1
+    return holidays
+
+def get_in_holidays(year: int) -> Dict[date, float]:
+    """Generate Indian holidays."""
+    holidays = {}
+    
+    # Republic Day
+    holidays[date(year, 1, 26)] = 0.6
+    holidays[date(year, 1, 25)] = 1.3 # Travel before
+    
+    # Independence Day
+    holidays[date(year, 8, 15)] = 0.6
+    
+    # Gandhi Jayanti
+    holidays[date(year, 10, 2)] = 0.8
+    
+    # Variable Holidays (Hardcoded for 2020-2030)
+    # Holi
+    holi_dates = {
+        2020: date(2020, 3, 10),
+        2021: date(2021, 3, 29),
+        2022: date(2022, 3, 18),
+        2023: date(2023, 3, 8),
+        2024: date(2024, 3, 25), 
+        2025: date(2025, 3, 14), 
+        2026: date(2026, 3, 4),
+        2027: date(2027, 3, 22),
+        2028: date(2028, 3, 11),
+        2029: date(2029, 3, 1),
+        2030: date(2030, 3, 20)
+    }
+    if year in holi_dates:
+        h_date = holi_dates[year]
+        holidays[h_date] = 0.5 # People stay home
+        holidays[h_date - timedelta(days=1)] = 1.4 # Travel home
+        holidays[h_date + timedelta(days=1)] = 1.3 # Return
         
-        # Easter (Western) - Computus Algorithm
-        a = year % 19
-        b = year // 100
-        c = year % 100
-        d = b // 4
-        e = b % 4
-        f = (b + 8) // 25
-        g = (b - f + 1) // 3
-        h = (19 * a + b - d - g + 15) % 30
-        i = c // 4
-        k = c % 4
-        l = (32 + 2 * e + 2 * i - h - k) % 7
-        m = (a + 11 * h + 22 * l) // 451
-        month = (h + l - 7 * m + 114) // 31
-        day = ((h + l - 7 * m + 114) % 31) + 1
-        easter_sunday = date(year, month, day)
-        
-        holidays[easter_sunday] = 0.8  # Low travel on Sunday itself
-        holidays[easter_sunday - timedelta(days=2)] = 1.3  # Good Friday
-        holidays[easter_sunday + timedelta(days=1)] = 1.2  # Easter Monday
-        
-        # Memorial Day (US) - Last Monday of May
-        may_31 = date(year, 5, 31)
-        # weekday(): Mon=0. Days to subtract to get to Mon: may_31.weekday()
-        memorial_day = may_31 - timedelta(days=may_31.weekday())
-        holidays[memorial_day] = 0.7
-        holidays[memorial_day - timedelta(days=3)] = 1.3  # Friday before
-        
-        # July 4th (US)
-        holidays[date(year, 7, 4)] = 0.7
-        holidays[date(year, 7, 3)] = 1.2
-        holidays[date(year, 7, 5)] = 1.2
-        
-        # Labor Day (US) - 1st Monday of September
-        sep_1 = date(year, 9, 1)
-        days_to_mon = (0 - sep_1.weekday() + 7) % 7
-        labor_day = sep_1 + timedelta(days=days_to_mon)
-        holidays[labor_day] = 0.7
-        holidays[labor_day - timedelta(days=3)] = 1.3 # Friday before
-        
-        # Thanksgiving (US) - 4th Thursday of November
-        # Calculate 4th Thursday
-        nov_1 = date(year, 11, 1)
-        # weekday(): Mon=0, Thu=3
-        # Days to first Thursday: (3 - nov_1.weekday() + 7) % 7
-        days_to_first_thu = (3 - nov_1.weekday() + 7) % 7
-        first_thu = nov_1 + timedelta(days=days_to_first_thu)
-        thanksgiving = first_thu + timedelta(weeks=3)
-        
-        holidays[thanksgiving] = 0.6  # Low demand on actual day
-        holidays[thanksgiving - timedelta(days=1)] = 1.5  # Wed before (Peak travel)
-        holidays[thanksgiving + timedelta(days=3)] = 1.5  # Sun after (Peak return)
-        
-        # Christmas Season
-        # Pre-holiday rush
-        for d in range(20, 25):
-            try:
-                holidays[date(year, 12, d)] = 1.4
-            except ValueError:
-                pass
-                
-        # Christmas Day
-        holidays[date(year, 12, 25)] = 0.5
-        
-        # Post-holiday / Pre-NYE
-        for d in range(26, 31):
-            try:
-                holidays[date(year, 12, d)] = 1.2
-            except ValueError:
-                pass
+    # Diwali
+    diwali_dates = {
+        2020: date(2020, 11, 14),
+        2021: date(2021, 11, 4),
+        2022: date(2022, 10, 24),
+        2023: date(2023, 11, 12),
+        2024: date(2024, 11, 1), 
+        2025: date(2025, 10, 20), 
+        2026: date(2026, 11, 8),
+        2027: date(2027, 10, 29),
+        2028: date(2028, 10, 17),
+        2029: date(2029, 11, 5),
+        2030: date(2030, 10, 26)
+    }
+    if year in diwali_dates:
+        d_date = diwali_dates[year]
+        holidays[d_date] = 0.4 # Low travel on day
+        # Massive travel spike before
+        for i in range(1, 4):
+            holidays[d_date - timedelta(days=i)] = 1.6
+        # Return spike
+        for i in range(1, 3):
+            holidays[d_date + timedelta(days=i)] = 1.4
             
     return holidays
+
+def get_cn_holidays(year: int) -> Dict[date, float]:
+    """Generate Chinese holidays."""
+    holidays = {}
+    
+    # New Year
+    holidays[date(year, 1, 1)] = 0.8
+    
+    # Labor Day
+    holidays[date(year, 5, 1)] = 0.7
+    # Golden Week around May 1
+    for i in range(1, 4):
+        holidays[date(year, 5, 1) + timedelta(days=i)] = 1.3
+        
+    # National Day / Golden Week (Oct 1-7)
+    holidays[date(year, 10, 1)] = 0.5
+    for i in range(1, 8):
+        holidays[date(year, 10, 1) + timedelta(days=i)] = 1.5 # Massive tourism
+        
+    # Chinese New Year (Spring Festival) - Variable
+    cny_dates = {
+        2020: date(2020, 1, 25),
+        2021: date(2021, 2, 12),
+        2022: date(2022, 2, 1),
+        2023: date(2023, 1, 22),
+        2024: date(2024, 2, 10), 
+        2025: date(2025, 1, 29), 
+        2026: date(2026, 2, 17),
+        2027: date(2027, 2, 6),
+        2028: date(2028, 1, 26),
+        2029: date(2029, 2, 13),
+        2030: date(2030, 2, 3)
+    }
+    if year in cny_dates:
+        c_date = cny_dates[year]
+        holidays[c_date] = 0.3 # Family time
+        # Chunyun (Spring Festival Travel Rush) - Largest human migration
+        # 1 week before
+        for i in range(1, 8):
+            holidays[c_date - timedelta(days=i)] = 1.8
+        # 1 week after
+        for i in range(1, 8):
+            holidays[c_date + timedelta(days=i)] = 1.6
+            
+    return holidays
+
+def get_eu_holidays(year: int) -> Dict[date, float]:
+    """Generate European holidays (General)."""
+    holidays = {}
+    
+    # New Year
+    holidays[date(year, 1, 1)] = 0.6
+    
+    # Easter
+    easter = get_easter_date(year)
+    holidays[easter] = 0.7
+    holidays[easter - timedelta(days=2)] = 1.3 # Good Friday
+    holidays[easter + timedelta(days=1)] = 1.3 # Easter Monday
+    
+    # Summer Holidays (August)
+    # General high demand throughout August
+    for d in range(1, 32):
+        holidays[date(year, 8, d)] = 1.2
+        
+    # Christmas
+    holidays[date(year, 12, 25)] = 0.5
+    holidays[date(year, 12, 26)] = 0.6 # Boxing Day
+    for d in range(20, 25): holidays[date(year, 12, d)] = 1.3
+    
+    return holidays
+
+def generate_holidays_for_route(years: List[int], origin_country: str = "US", dest_country: str = "US") -> Dict[date, float]:
+    """
+    Generate holidays based on origin and destination countries.
+    Combines holidays from both, taking the maximum multiplier if they overlap.
+    """
+    holidays = {}
+    
+    country_map = {
+        "US": get_us_holidays,
+        "USA": get_us_holidays,
+        "IN": get_in_holidays,
+        "IND": get_in_holidays,
+        "CN": get_cn_holidays,
+        "CHN": get_cn_holidays,
+        "GB": get_eu_holidays, # Proxy for now
+        "UK": get_eu_holidays,
+        "DE": get_eu_holidays,
+        "FR": get_eu_holidays,
+        "EU": get_eu_holidays
+    }
+    
+    for year in years:
+        # Get Origin Holidays
+        origin_func = country_map.get(origin_country, get_us_holidays)
+        origin_hols = origin_func(year)
+        
+        # Get Destination Holidays
+        dest_func = country_map.get(dest_country, get_us_holidays)
+        dest_hols = dest_func(year)
+        
+        # Merge
+        all_dates = set(origin_hols.keys()) | set(dest_hols.keys())
+        
+        for d in all_dates:
+            # If it's a holiday in both, take the one with higher impact (further from 1.0)
+            # Or just multiply? Multiplying might be too aggressive (1.5 * 1.5 = 2.25)
+            # Taking max is safer for peaks, min for troughs.
+            
+            val_o = origin_hols.get(d, 1.0)
+            val_d = dest_hols.get(d, 1.0)
+            
+            # Logic:
+            # If both are > 1 (High demand), take max.
+            # If both are < 1 (Low demand), take min.
+            # If mixed, average? Or let the peak dominate?
+            # Usually a holiday at one end drives traffic.
+            
+            if val_o > 1.0 and val_d > 1.0:
+                final_val = max(val_o, val_d)
+            elif val_o < 1.0 and val_d < 1.0:
+                final_val = min(val_o, val_d)
+            else:
+                # One is high, one is low/neutral.
+                # E.g. Diwali (High in IN) vs Normal day in US. -> High demand (IN->US traffic)
+                # E.g. Xmas (Low in US) vs Normal day in CN. -> Low demand (US->CN traffic drops?)
+                # Actually, if it's a holiday, people travel.
+                # If it's "Low on day" (like Xmas day), it suppresses travel.
+                
+                # Let's prioritize the deviation from 1.0
+                dev_o = abs(val_o - 1.0)
+                dev_d = abs(val_d - 1.0)
+                
+                if dev_o > dev_d:
+                    final_val = val_o
+                else:
+                    final_val = val_d
+            
+            holidays[d] = final_val
+            
+    return holidays
+
+def generate_default_holidays(years: List[int]) -> Dict[date, float]:
+    """Legacy wrapper for US holidays."""
+    return generate_holidays_for_route(years, "US", "US")
+
+def get_northern_hemisphere_seasonality() -> Dict[int, float]:
+    """
+    Typical Northern Hemisphere seasonality (US, Europe, East Asia).
+    - Summer Peak (Jun-Aug)
+    - Winter Holiday Peak (Dec)
+    - Low Season (Jan-Feb)
+    """
+    return {
+        1: 0.85,  # Jan: Post-holiday slump
+        2: 0.90,  # Feb: Low season
+        3: 1.00,  # Mar: Spring break start
+        4: 1.05,  # Apr: Spring
+        5: 1.05,  # May: Pre-summer
+        6: 1.20,  # Jun: Summer start
+        7: 1.30,  # Jul: Summer peak
+        8: 1.30,  # Aug: Summer peak
+        9: 1.00,  # Sep: Back to school
+        10: 1.00, # Oct: Fall
+        11: 0.95, # Nov: Pre-holiday
+        12: 1.25  # Dec: Holiday season
+    }
+
+def get_southern_hemisphere_seasonality() -> Dict[int, float]:
+    """
+    Typical Southern Hemisphere seasonality (Australia, South America, South Africa).
+    - Summer Peak (Dec-Feb)
+    - Winter Low (Jun-Aug)
+    """
+    return {
+        1: 1.25,  # Jan: Summer peak
+        2: 1.15,  # Feb: Summer ending
+        3: 1.05,  # Mar: Autumn
+        4: 1.00,  # Apr: Easter/Autumn
+        5: 0.90,  # May: Pre-winter
+        6: 0.85,  # Jun: Winter start
+        7: 0.85,  # Jul: Winter peak
+        8: 0.90,  # Aug: Winter ending
+        9: 1.00,  # Sep: Spring
+        10: 1.05, # Oct: Spring
+        11: 1.10, # Nov: Pre-summer
+        12: 1.30  # Dec: Summer/Holiday peak
+    }
+
+def get_tropical_seasonality() -> Dict[int, float]:
+    """
+    Typical Tropical seasonality (SE Asia, Caribbean).
+    - High Season: Dry/Cooler (Dec-Apr)
+    - Low Season: Monsoon/Hot (May-Oct)
+    - Peaks for holidays
+    """
+    return {
+        1: 1.20,  # Jan: High season (Dry)
+        2: 1.20,  # Feb: High season
+        3: 1.15,  # Mar: High season
+        4: 1.10,  # Apr: Shoulder
+        5: 0.90,  # May: Low season (Heat/Rain)
+        6: 0.90,  # Jun: Low season
+        7: 1.00,  # Jul: Summer holidays (School breaks bring some traffic)
+        8: 1.00,  # Aug: Summer holidays
+        9: 0.85,  # Sep: Low season (Peak Hurricane/Monsoon)
+        10: 0.90, # Oct: Shoulder
+        11: 1.05, # Nov: Season starting
+        12: 1.30  # Dec: Peak Holiday
+    }
+
+def get_seasonality_for_route(origin_country: str, dest_country: str) -> Dict[int, float]:
+    """
+    Determine seasonality based on route geography.
+    """
+    # Define regions
+    southern_hemisphere = {'AU', 'NZ', 'ZA', 'AR', 'BR', 'CL'}
+    tropical = {'TH', 'SG', 'ID', 'VN', 'MY', 'PH', 'MX', 'JM', 'DO'}
+    
+    # Normalize inputs
+    o_code = origin_country.upper()
+    d_code = dest_country.upper()
+    
+    # 1. If either is Southern Hemisphere, use Southern pattern?
+    # Actually, if flying US -> Australia, the peak is likely Dec-Feb (Aus Summer)
+    # If flying Australia -> US, peak is likely Dec-Jan (Aus Summer holidays)
+    # So Southern Hemisphere dominance is strong for long-haul.
+    if o_code in southern_hemisphere or d_code in southern_hemisphere:
+        return get_southern_hemisphere_seasonality()
+        
+    # 2. If destination is Tropical (Leisure), use Tropical pattern
+    if d_code in tropical:
+        return get_tropical_seasonality()
+        
+    # 3. Default to Northern Hemisphere
+    return get_northern_hemisphere_seasonality()
+

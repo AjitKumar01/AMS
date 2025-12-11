@@ -41,3 +41,4 @@ database/airports.db
 
 # Docker
 .docker/
+*.log
