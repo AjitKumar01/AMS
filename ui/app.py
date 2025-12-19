@@ -54,10 +54,20 @@ def main():
         
         st.subheader("Network & Airlines")
         selected_airlines = st.multiselect("Select Airlines", ["AA", "UA", "DL"], default=["AA", "UA", "DL"])
-        single_flight_mode = st.checkbox("Single Flight Mode (JFK-LAX only)", False)
+        single_flight_mode = st.checkbox("Single Route Mode", False, help="Simulate only the route specified in Network Map below. If unchecked, the map route is still used.")
+        
+        st.subheader("Features")
+        enable_holidays = st.checkbox("Enable Holidays", True, help="Include major holidays in demand generation")
         
         st.subheader("RM Strategy")
-        rm_method = st.selectbox("RM Method", ["EMSR-b", "EMSR-a", "Simple"])
+        rm_method = st.selectbox("RM Method", ["EMSR-b", "EMSR-a", "BidPrice", "Simple"])
+        forecast_method = st.selectbox("Forecast Method", [
+            "pickup", 
+            "additive_pickup", 
+            "multiplicative_pickup",
+            "exponential_smoothing", 
+            "historical_average"
+        ])
         choice_model = st.selectbox("Choice Model", ["mnl", "enhanced", "cheapest", "custom"])
         
         # Custom Choice Parameters
@@ -189,14 +199,18 @@ def main():
             "start_date": str(start_date),
             "end_date": str(end_date),
             "rm_method": rm_method,
+            "forecast_method": forecast_method,
             "choice_model": choice_model,
             "dynamic_pricing": dynamic_pricing,
             "overbooking": overbooking,
+            "enable_holidays": enable_holidays,
             "demand_multiplier": demand_multiplier,
             "random_seed": 42,
             "selected_airlines": selected_airlines,
             "demand_pattern": demand_pattern,
             "single_flight_mode": single_flight_mode,
+            "route_origin": map_source,  # Always send the route from the map inputs
+            "route_destination": map_destination,  # Always send the route from the map inputs
             "customer_currency": customer_currency,
             "base_currency": base_currency,
             "demand_mean": demand_mean,

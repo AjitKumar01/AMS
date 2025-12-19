@@ -51,6 +51,11 @@ def main():
         
         # Detailed Demand Inputs
         with st.expander("Detailed Demand Settings"):
+            st.markdown("### Demand Volume")
+            col_demand1, col_demand2 = st.columns(2)
+            demand_mean = col_demand1.number_input("Mean Daily Demand", value=100.0, step=10.0, help="Average bookings per flight per day")
+            demand_std = col_demand2.number_input("Demand Std Dev", value=20.0, step=5.0, help="Standard deviation of demand")
+            
             st.markdown("### Customer Segments")
             business_proportion = st.slider("Business Traveler %", 0.0, 1.0, 0.30, 0.05)
             
@@ -65,7 +70,7 @@ def main():
         
         st.subheader("Network & Airlines")
         selected_airlines = st.multiselect("Select Airlines", ["AA", "UA", "DL"], default=["AA", "UA", "DL"])
-        single_flight_mode = st.checkbox("Single Flight Mode (JFK-LAX only)", False)
+        single_flight_mode = st.checkbox("Single Route Mode", True, help="Simulate only the route specified in Network Map below (recommended). Uncheck to simulate all predefined routes.")
         
         st.subheader("RM Strategy")
         rm_method = st.selectbox("RM Method", ["EMSR-b", "BidPrice", "EMSR-a", "Simple"])
@@ -253,8 +258,12 @@ def main():
             "selected_airlines": selected_airlines,
             "demand_pattern": demand_pattern,
             "single_flight_mode": single_flight_mode,
+            "route_origin": map_source,  # Always send the route from the map inputs
+            "route_destination": map_destination,  # Always send the route from the map inputs
             "customer_currency": customer_currency,
             "base_currency": base_currency,
+            "demand_mean": demand_mean,
+            "demand_std": demand_std,
             "business_proportion": business_proportion,
             "business_wtp": business_wtp,
             "leisure_wtp": leisure_wtp,

@@ -23,15 +23,23 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from core.simulator import Simulator, SimulationConfig
 from core.models import BookingClass
 from demand.forecaster import DemandForecaster, ForecastMethod
-from demand.generator import MultiStreamDemandGenerator, generate_holidays_for_route
+from demand.generator import MultiStreamDemandGenerator, DemandStreamConfig, generate_holidays_for_route
 from inventory.network import NetworkOptimizer
 from competition.market import Market
+from competition.airline import Airline, CompetitiveStrategy
 
 # Import helper functions from the example
 from examples.competitive_simulation import (
     create_competitive_network,
     create_airlines,
     create_competitive_demand
+)
+
+# Import dynamic network creation
+from dynamic_network import (
+    create_dynamic_network,
+    get_demand_parameters_for_route,
+    get_airport_from_db
 )
 
 # Setup logging
@@ -70,7 +78,9 @@ class SimulationRequest(BaseModel):
     # New fields
     selected_airlines: List[str] = Field(default=["AA", "UA", "DL"])
     demand_pattern: str = Field(default="default", description="default, high_business, high_leisure")
-    single_flight_mode: bool = Field(default=False, description="Simulate only one route (JFK-LAX)")
+    single_flight_mode: bool = Field(default=False, description="Simulate only one route")
+    route_origin: Optional[str] = Field(default=None, description="Origin airport code (e.g., JFK). If set with route_destination, filters to this route.")
+    route_destination: Optional[str] = Field(default=None, description="Destination airport code (e.g., LAX). If set with route_origin, filters to this route.")
     enable_holidays: bool = Field(default=True, description="Enable holiday demand seasonality")
     customer_currency: str = Field(default="USD")
     base_currency: str = Field(default="USD")
@@ -188,20 +198,123 @@ def run_simulation_task(sim_id: str, request: SimulationRequest):
         )
 
         # 2. Create Network & Airlines
-        network = create_competitive_network()
-        airlines = create_airlines(network['routes'])
+        # Check if user specified a custom route
+        use_dynamic_network = False
+        route_key = None
+        origin_code = request.route_origin
+        dest_code = request.route_destination
         
-        # Filter airlines based on request
-        if request.selected_airlines:
-            airlines = {k: v for k, v in airlines.items() if k in request.selected_airlines}
+        if origin_code and dest_code:
+            route_key = f"{origin_code}-{dest_code}"
+        elif request.single_flight_mode:
+            route_key = "JFK-LAX"
+            origin_code = "JFK"
+            dest_code = "LAX"
+        
+        # Check if route is in predefined network
+        predefined_routes = {'JFK-LAX', 'JFK-ORD', 'ORD-LAX', 'LAX-SFO'}
+        
+        if route_key and route_key not in predefined_routes:
+            # Use dynamic network creation for non-predefined routes
+            logger.info(f"Creating dynamic network for route {route_key}")
+            dynamic_net = create_dynamic_network(
+                origin_code, 
+                dest_code, 
+                airline_codes=request.selected_airlines or ['AA', 'UA', 'DL']
+            )
             
-        # Filter routes if single flight mode
-        if request.single_flight_mode:
-            # Keep only JFK-LAX
-            network['routes'] = {k: v for k, v in network['routes'].items() if k == 'JFK-LAX'}
-            # Filter airline schedules to match
-            for code, airline in airlines.items():
-                airline.schedules = [s for s in airline.schedules if s.route.origin.code == 'JFK' and s.route.destination.code == 'LAX']
+            if dynamic_net is None:
+                # Airport not found in database
+                raise ValueError(f"Could not create route {route_key}. Check that both airports exist in the database.")
+            
+            use_dynamic_network = True
+            network = {
+                'routes': {route_key: dynamic_net['route']},
+                'airports': dynamic_net['airports']
+            }
+            
+            # Create airlines with dynamic schedules
+            airlines = {}
+            for code in (request.selected_airlines or ['AA', 'UA', 'DL']):
+                if code in dynamic_net['schedules_by_airline']:
+                    strategy = {
+                        'AA': CompetitiveStrategy.AGGRESSIVE,
+                        'UA': CompetitiveStrategy.ML_BASED,
+                        'DL': CompetitiveStrategy.CONSERVATIVE
+                    }.get(code, CompetitiveStrategy.ML_BASED)
+                    
+                    airline = Airline(
+                        code=code,
+                        name={'AA': 'American Airlines', 'UA': 'United Airlines', 'DL': 'Delta Air Lines'}.get(code, f'Airline {code}'),
+                        strategy=strategy,
+                        base_price_multiplier=1.0,
+                        quality_multiplier=1.0,
+                        cost_per_seat_mile=0.11,
+                        brand_preference=0.1
+                    )
+                    for schedule in dynamic_net['schedules_by_airline'][code]:
+                        airline.add_schedule(schedule)
+                    airlines[code] = airline
+            
+            logger.info(f"Dynamic network created: {len(airlines)} airlines, distance={dynamic_net['distance_km']:.0f}km")
+        else:
+            # Use predefined network
+            network = create_competitive_network()
+            airlines = create_airlines(network['routes'])
+            
+            # Filter airlines based on request
+            if request.selected_airlines:
+                airlines = {k: v for k, v in airlines.items() if k in request.selected_airlines}
+                
+            # Filter routes if single flight mode or specific route selected
+            if route_key:
+                if route_key in network['routes']:
+                    network['routes'] = {k: v for k, v in network['routes'].items() if k == route_key}
+                    # Filter airline schedules to match
+                    for code, airline in airlines.items():
+                        airline.schedules = [s for s in airline.schedules if s.route.origin.code == origin_code and s.route.destination.code == dest_code]
+                else:
+                    # Route not in predefined network - try dynamic creation
+                    logger.info(f"Route {route_key} not in predefined network, attempting dynamic creation")
+                    dynamic_net = create_dynamic_network(
+                        origin_code, 
+                        dest_code, 
+                        airline_codes=request.selected_airlines or ['AA', 'UA', 'DL']
+                    )
+                    
+                    if dynamic_net is None:
+                        raise ValueError(f"Could not create route {route_key}. Check that both airports exist in the database.")
+                    
+                    use_dynamic_network = True
+                    network = {
+                        'routes': {route_key: dynamic_net['route']},
+                        'airports': dynamic_net['airports']
+                    }
+                    
+                    # Recreate airlines with dynamic schedules
+                    airlines = {}
+                    for code in (request.selected_airlines or ['AA', 'UA', 'DL']):
+                        if code in dynamic_net['schedules_by_airline']:
+                            strategy = {
+                                'AA': CompetitiveStrategy.AGGRESSIVE,
+                                'UA': CompetitiveStrategy.ML_BASED,
+                                'DL': CompetitiveStrategy.CONSERVATIVE
+                            }.get(code, CompetitiveStrategy.ML_BASED)
+                            
+                            airline = Airline(
+                                code=code,
+                                name={'AA': 'American Airlines', 'UA': 'United Airlines', 'DL': 'Delta Air Lines'}.get(code, f'Airline {code}'),
+                                strategy=strategy,
+                                base_price_multiplier=1.0,
+                                quality_multiplier=1.0,
+                                cost_per_seat_mile=0.11,
+                                brand_preference=0.1
+                            )
+                            for schedule in dynamic_net['schedules_by_airline'][code]:
+                                airline.add_schedule(schedule)
+                            airlines[code] = airline
+                    
+                    logger.info(f"Dynamic fallback: {len(airlines)} airlines, distance={dynamic_net['distance_km']:.0f}km")
         
         simulations[sim_id]["progress"] = 20
         simulations[sim_id]["message"] = "Setting up market and forecasters..."
@@ -228,20 +341,33 @@ def run_simulation_task(sim_id: str, request: SimulationRequest):
         simulations[sim_id]["message"] = "Generating demand..."
 
         # 5. Generate Demand
-        # We need to pass the filtered routes to create_competitive_demand, 
-        # but create_competitive_demand takes the full routes dict from create_competitive_network.
-        # However, it uses keys like 'JFK-LAX'.
-        # If we filtered network['routes'], we might break create_competitive_demand if it expects all keys.
-        # Let's check create_competitive_demand implementation.
-        # It uses routes['JFK-LAX'] etc. So if we removed them from network['routes'], it will fail.
-        
-        # Solution: Generate ALL demand first, then filter streams based on available routes.
-        full_network = create_competitive_network()
-        demand_streams = create_competitive_demand(full_network['routes'])
-        
-        # Filter demand streams if single flight mode
-        if request.single_flight_mode:
-             demand_streams = [s for s in demand_streams if s.origin.code == 'JFK' and s.destination.code == 'LAX']
+        if use_dynamic_network:
+            # Create demand stream dynamically based on route characteristics
+            route = network['routes'][route_key]
+            demand_params = get_demand_parameters_for_route(route)
+            
+            demand_streams = [DemandStreamConfig(
+                stream_id=f"{route_key}-Main",
+                origin=route.origin,
+                destination=route.destination,
+                mean_daily_demand=demand_params['mean_daily_demand'] * request.demand_multiplier,
+                business_proportion=request.business_proportion or demand_params['business_proportion'],
+                business_wtp_mean=request.business_wtp or demand_params['business_wtp_mean'],
+                business_wtp_std=demand_params['business_wtp_std'],
+                leisure_wtp_mean=request.leisure_wtp or demand_params['leisure_wtp_mean'],
+                leisure_wtp_std=demand_params['leisure_wtp_std'],
+                mean_advance_purchase=demand_params['mean_advance_purchase'],
+                max_advance_days=demand_params['max_advance_days']
+            )]
+            logger.info(f"Dynamic demand: {demand_params['mean_daily_demand']:.0f} pax/day, {demand_params['business_proportion']*100:.0f}% business")
+        else:
+            # Use predefined demand streams
+            full_network = create_competitive_network()
+            demand_streams = create_competitive_demand(full_network['routes'])
+            
+            # Filter demand streams based on route selection
+            if route_key:
+                demand_streams = [s for s in demand_streams if s.origin.code == origin_code and s.destination.code == dest_code]
         
         # Generate holidays if enabled
         years = []
@@ -444,6 +570,50 @@ def download_file(sim_id: str, airline_code: str, filename: str):
         raise HTTPException(status_code=404, detail="File not found")
     
     return FileResponse(file_path, filename=filename)
+
+@app.get("/airports", response_model=List[AirportInfo])
+def list_airports(country: str = None, search: str = None, limit: int = 100):
+    """
+    List all airports, optionally filtered by country or search term.
+    
+    - country: Filter by country name (e.g., "USA", "UK")
+    - search: Search in airport code, name, or city
+    - limit: Maximum number of results
+    """
+    if not DB_PATH.exists():
+        raise HTTPException(status_code=500, detail="Airport database not found")
+        
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    
+    query = "SELECT iata_code, name, city, country, latitude, longitude FROM airports"
+    params = []
+    
+    if country:
+        query += " WHERE country = ?"
+        params.append(country)
+    elif search:
+        query += " WHERE iata_code LIKE ? OR name LIKE ? OR city LIKE ?"
+        search_term = f"%{search}%"
+        params.extend([search_term, search_term, search_term])
+    
+    query += f" ORDER BY iata_code LIMIT {limit}"
+    
+    cursor.execute(query, params)
+    rows = cursor.fetchall()
+    conn.close()
+    
+    return [
+        AirportInfo(
+            iata_code=row[0],
+            name=row[1],
+            city=row[2],
+            country=row[3],
+            latitude=row[4],
+            longitude=row[5]
+        )
+        for row in rows
+    ]
 
 @app.get("/airports/{code}", response_model=AirportInfo)
 def get_airport(code: str):
