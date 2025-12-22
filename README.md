@@ -296,10 +296,20 @@ pyairline_rm/                       (~5,000+ lines total)
 
 ## 📚 Documentation
 
-- **README.md** - This file (overview)
-- **GETTING_STARTED.md** - Installation and basic usage
-- **ADVANCED_FEATURES.md** - Deep dive into competition, network RM, ML forecasting
-- **FEATURE_SUMMARY.md** - Complete feature list
+### Quick Start
+- **README.md** - This file (overview and quick start)
+- **[docs/GETTING_STARTED.md](docs/GETTING_STARTED.md)** - Installation and basic usage
+
+### In-Depth Guides
+- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** - System architecture, data flow, and design patterns
+- **[docs/API_REFERENCE.md](docs/API_REFERENCE.md)** - Complete REST API documentation
+- **[docs/DEVELOPER_GUIDE.md](docs/DEVELOPER_GUIDE.md)** - Contributing, testing, and extending the system
+
+### Feature Documentation
+- **[docs/ADVANCED_FEATURES.md](docs/ADVANCED_FEATURES.md)** - Deep dive into competition, network RM, ML forecasting
+- **[docs/FEATURE_SUMMARY.md](docs/FEATURE_SUMMARY.md)** - Complete feature list
+- **[docs/OVERBOOKING_AND_CHOICE.md](docs/OVERBOOKING_AND_CHOICE.md)** - Overbooking and choice model details
+- **[docs/DATA_EXPORT_README.md](docs/DATA_EXPORT_README.md)** - Data export and analysis guide
 
 ## 🔑 Key Takeaways
 

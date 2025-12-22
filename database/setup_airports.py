@@ -1,3 +1,27 @@
+"""
+Airport database setup script for PyAirline RM.
+
+This script initializes the SQLite database with airport data including:
+- IATA codes (3-letter airport identifiers)
+- Airport names and cities
+- Geographic coordinates (latitude/longitude)
+- Country information
+
+The database supports 100+ major international airports across:
+- North America (USA, Canada, Mexico)
+- Europe (UK, France, Germany, Spain, Italy, Netherlands, etc.)
+- Asia (Japan, China, South Korea, Singapore, Hong Kong, etc.)
+- Middle East (UAE, Qatar, Saudi Arabia, Israel)
+- Oceania (Australia, New Zealand)
+- South America (Brazil, Argentina, Chile, Colombia)
+- Africa (South Africa, Egypt, Morocco, Kenya)
+
+Usage:
+    python database/setup_airports.py
+
+This creates/recreates the airports.db SQLite database file.
+"""
+
 import sqlite3
 import os
 

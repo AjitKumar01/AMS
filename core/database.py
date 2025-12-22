@@ -1,3 +1,15 @@
+"""
+Database management for simulation results.
+
+This module provides SQLite-based storage for:
+- Booking records
+- Customer information
+- Flight metrics
+- Simulation snapshots
+
+Uses SQLite for simplicity and portability. In production,
+consider PostgreSQL for concurrent access.
+"""
 
 import sqlite3
 import logging
